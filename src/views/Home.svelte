@@ -103,10 +103,12 @@
   // HomeHeroSearch 以 `bind:query` 写回。
   let searchQuery = $state('')
   let deferredSearchQuery = $state('')
+  let searchComposing = $state(false)
   let searchFilterTimer: ReturnType<typeof setTimeout> | null = null
   let searchBoxVisible = $state(true)
   let stopSearchBoxObserver: (() => void) | null = null
   const searchBoxShow = $derived(settings?.search_box_show ?? true)
+  const canSearchWeb = $derived(searchBoxShow && (settings?.search_engine?.engines?.length ?? 0) > 0)
   let activeId = $state('')
   // 每次整体替换（setSelectedCategory）；不做深层代理。
   let selectedCategoryIds = $state.raw(new Map<number, number>())
@@ -116,6 +118,7 @@
   let scrollFrame: number | null = null
   let scrollSpySuppressedUntil = 0
   let homeSortMode = $state(false)
+  let homeSortCategoryId: number | null = null
   let homeSortSaving = $state(false)
   // 每次整体替换；不做深层代理。
   let homeSortDraft: PublicBookmark[] = $state.raw([])
@@ -156,7 +159,11 @@
 
   $effect.pre(() => {
     const query = searchQuery
-    if (query !== deferredSearchQuery) untrack(() => scheduleSearchFilterUpdate(query))
+    const filteredQuery = deferredSearchQuery
+    untrack(() => {
+      if (query !== filteredQuery) scheduleSearchFilterUpdate(query)
+      else cancelSearchFilterUpdate()
+    })
   })
   const normalizedSearchQuery = $derived(normalizeSearchQuery(deferredSearchQuery))
   const hasSearchQuery = $derived(normalizedSearchQuery.length > 0)
@@ -244,15 +251,25 @@
     ))
   }
 
-  function startHomeSort(): void {
+  async function startHomeSort(categoryId: number): Promise<void> {
     if (homeSortMode) return
     homeSortError = ''
     homeSortDraft = [...sortedBookmarks]
+    homeSortCategoryId = categoryId
     homeSortMode = true
+    const targetId = normalizeSectionId(categoryId)
+    activeId = targetId
+
+    // 排序会展开前面的分类，等展开后的目标节点就位再读取位置。
+    await tick()
+    if (!homeSortMode) return
+    const target = document.getElementById(targetId)
+    if (target) scrollToHomeSortTarget(target)
   }
 
   function cancelHomeSort(): void {
     homeSortMode = false
+    homeSortCategoryId = null
     homeSortDraft = []
     homeSortError = ''
   }
@@ -296,21 +313,33 @@
       return
     }
 
+    const categoryId = homeSortCategoryId
     homeSortSaving = true
     homeSortError = ''
     try {
       const categoryOrders = buildHomeSortCategoryOrders(sortedCategories, homeSortDraft)
       await onReorganizeBookmarks(categoryOrders)
-      cancelHomeSort()
     } catch (error) {
       // 整理接口是全量提交，失败说明草稿与服务端集合已不一致：
       // 丢弃草稿退出排序会话，但保留工具条用于展示错误，否则错误没有落点。
-      homeSortMode = false
-      homeSortDraft = []
+      cancelHomeSort()
       homeSortError = getErrorMessage(error)
+      return
     } finally {
       homeSortSaving = false
     }
+
+    cancelHomeSort()
+    if (categoryId === null) return
+    const { root, child } = resolveHomeCategorySelection(categoryForest, categoryId)
+    if (!root || (child?.id ?? root.id) !== categoryId) return
+
+    setSelectedCategory(root.id, categoryId)
+    activeId = normalizeSectionId(categoryId)
+    // 普通视图的子分类内容在父分类分组内，等收起后再定位整个分组。
+    await tick()
+    const target = rootSectionNodes.get(root.id)
+    if (target) scrollToHomeSortTarget(target)
   }
 
   function scheduleSearchFilterUpdate(value: string): void {
@@ -326,11 +355,13 @@
     }, SEARCH_FILTER_DEBOUNCE_MS)
   }
 
+  function cancelSearchFilterUpdate(): void {
+    if (typeof window !== 'undefined' && searchFilterTimer) window.clearTimeout(searchFilterTimer)
+    searchFilterTimer = null
+  }
+
   function clearSearchImmediately(): void {
-    if (typeof window !== 'undefined' && searchFilterTimer) {
-      window.clearTimeout(searchFilterTimer)
-      searchFilterTimer = null
-    }
+    cancelSearchFilterUpdate()
     searchQuery = ''
     deferredSearchQuery = ''
   }
@@ -387,20 +418,28 @@
     if (nextId !== activeId) activeId = nextId
   }
 
-  async function scrollContentIntoView(): Promise<void> {
-    await tick()
-    if (!contentAnchor || typeof window === 'undefined') return
-
-    const targetRect = contentAnchor.getBoundingClientRect()
+  function scrollHomeTo(target: HTMLElement, behavior: ScrollBehavior = 'smooth', desiredTopDistance = navigationScrollOffset): void {
+    const targetRect = target.getBoundingClientRect()
     const finalScroll = getHomeScrollTarget({
       currentScroll: window.scrollY,
       targetTop: targetRect.top,
       windowHeight: window.innerHeight,
       documentHeight: document.documentElement.scrollHeight,
-      desiredTopDistance: navigationScrollOffset,
+      desiredTopDistance,
     })
+    window.scrollTo({ top: finalScroll, behavior })
+  }
 
-    window.scrollTo({ top: finalScroll, behavior: 'smooth' })
+  function scrollToHomeSortTarget(target: HTMLElement): void {
+    scrollSpySuppressedUntil = performance.now() + 900
+    const offset = isTopNavigation ? Math.max(navigationScrollOffset, topNavBottom + 12) : navigationScrollOffset
+    scrollHomeTo(target, 'instant', offset)
+  }
+
+  async function scrollContentIntoView(): Promise<void> {
+    await tick()
+    if (!contentAnchor || typeof window === 'undefined') return
+    scrollHomeTo(contentAnchor)
   }
 
   async function handleNavigate(id: string | number): Promise<void> {
@@ -420,15 +459,7 @@
       return
     }
 
-    const targetRect = targetNode.getBoundingClientRect()
-    const finalScroll = getHomeScrollTarget({
-      currentScroll: window.scrollY,
-      targetTop: targetRect.top,
-      windowHeight: window.innerHeight,
-      documentHeight: document.documentElement.scrollHeight,
-      desiredTopDistance: navigationScrollOffset,
-    })
-    window.scrollTo({ top: finalScroll, behavior: 'smooth' })
+    scrollHomeTo(targetNode)
   }
   async function focusCategory(categoryId: number): Promise<void> {
     // focus 请求由响应式语句触发；等当前更新结束后再改选择，让分类分组重新派生。
@@ -490,10 +521,7 @@
   onDestroy(() => {
     stopSearchBoxObserver?.()
     stopSearchBoxObserver = null
-    if (typeof window !== 'undefined' && searchFilterTimer) {
-      window.clearTimeout(searchFilterTimer)
-      searchFilterTimer = null
-    }
+    cancelSearchFilterUpdate()
     if (typeof window !== 'undefined') {
       window.removeEventListener('scroll', scheduleActiveRootUpdate)
       if (scrollFrame != null) window.cancelAnimationFrame(scrollFrame)
@@ -538,6 +566,7 @@
     {settings}
     topNavigation={isTopNavigation}
     bind:query={searchQuery}
+    onCompositionChange={(active) => { searchComposing = active }}
   />
 
   <Sidebar
@@ -554,15 +583,19 @@
 
   <div class="content-layout" bind:this={contentAnchor}>
     <main class="content-panel">
-      {#if hasSearchQuery}
-        <HomeContentSummary
-          {hasSearchQuery}
-          visibleCategoriesCount={visibleCategories.length}
-          {visibleBookmarkCount}
-          totalCategories={sortedCategories.length}
-          {totalBookmarks}
-        />
+      <HomeContentSummary
+        {hasSearchQuery}
+        query={normalizeSearchQuery(searchQuery)}
+        settled={searchQuery === deferredSearchQuery && !searchComposing}
+        active={!guideOpen}
+        showVisual={hasSearchQuery}
+        visibleCategoriesCount={visibleCategories.length}
+        {visibleBookmarkCount}
+        totalCategories={sortedCategories.length}
+        {totalBookmarks}
+      />
 
+      {#if hasSearchQuery}
         {#if visibleCategoryForest.length > 0}
           <div class="search-results" aria-label="搜索结果">
             {#each visibleCategoryForest as category (category.id)}
@@ -632,6 +665,7 @@
         {:else}
           <HomeEmptyPanel
             {hasSearchQuery}
+            {canSearchWeb}
             onCreateBookmark={quickAddUrl ? createBookmarkFromSearch : undefined}
           />
         {/if}
@@ -696,7 +730,7 @@
                 reserveActions={isAuthenticated}
                 onCreateSubcategory={isAuthenticated && onOpenCreateCategory ? () => onOpenCreateCategory?.(category.id) : undefined}
                 onAddBookmark={isAuthenticated && !homeSortMode && onOpenCreateBookmark ? () => onOpenCreateBookmark?.(selectedCategory.id) : undefined}
-                onRequestSort={isAuthenticated && !homeSortMode ? startHomeSort : undefined}
+                onRequestSort={isAuthenticated && !homeSortMode ? () => startHomeSort(selectedCategory.id) : undefined}
                 onSelect={(id) => handleScopeSelect(category.id, id)}
                 {publicCategoryIds}
                 iconAccessKey={visibleIconAccessKey}
@@ -772,7 +806,7 @@
                     onCreateSubcategory={isAuthenticated && onOpenCreateCategory ? () => onOpenCreateCategory?.(category.id) : undefined}
                     onAddBookmark={onOpenCreateBookmark}
                     onEditBookmark={onEditBookmark}
-                    onRequestSort={startHomeSort}
+                    onRequestSort={() => startHomeSort(selectedCategory.id)}
                     onCancelSortSession={cancelHomeSort}
                     onSaveSortSession={saveHomeSort}
                     onSortDraft={handleHomeSortDraft}
@@ -837,6 +871,7 @@
     --home-stat-border: rgba(148, 163, 184, 0.24);
     --home-stat-shadow: 0 3px 10px rgba(15, 23, 42, 0.06);
     --home-accent-color: var(--theme-accent-color, var(--custom-accent-color, #2563eb));
+    --home-accent-text-color: var(--theme-accent-text-color, var(--home-accent-color));
     --category-root-font-size: var(--category-root-font-size-base, 16px);
     --category-root-icon-size: var(--category-root-icon-size-base, 20px);
     --category-child-font-size: min(var(--category-child-font-size-base, 14px), calc(var(--category-root-font-size) - 1px));
@@ -848,6 +883,13 @@
 
   .home-shell.top-navigation-layout {
     padding-top: var(--top-nav-padding, 5.25rem);
+  }
+
+  @media (max-width: 1650px) {
+    .home-shell.top-navigation-layout {
+      /* 操作按钮在导航栏下方使用 rem 尺寸；仅文字放大时，实测导航高度仍需配合相同尺度的留白。 */
+      padding-top: max(var(--top-nav-padding, 5.25rem), 4.25rem);
+    }
   }
 
   @media (min-width: 800px) {
@@ -1080,6 +1122,13 @@
     max-width: var(--content-max-width, 1200px);
     margin: 2rem auto 0;
     color: inherit;
+  }
+
+  @media (forced-colors: active) {
+    .home-shell :global(.bookmark-card:focus-visible) {
+      outline: 2px solid Highlight !important;
+      outline-offset: 2px;
+    }
   }
 
   @media (max-width: 799px) {
