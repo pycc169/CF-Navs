@@ -4,6 +4,7 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte'
   import { observeSortToolbar } from '../lib/homeSortToolbar'
   import { observeSearchBoxVisibility } from '../lib/searchBoxVisibility'
+  import { getHomeScrollSteps } from '../lib/homeScroll'
   import { getBookmarkQuickAddUrl } from '../lib/bookmarkQuickAdd'
   import Sidebar from '../components/Sidebar.svelte'
   import CategorySection from '../components/CategorySection.svelte'
@@ -62,6 +63,7 @@
     categories?: PublicCategory[]
     bookmarks?: PublicBookmark[]
     settings?: PublicSettings | null
+    cacheSearchEngineIcons?: boolean
     title?: string
     isAuthenticated?: boolean
     authLoading?: boolean
@@ -77,12 +79,14 @@
     activeThemeMode?: ThemeMode
     onToggleTheme?: () => AsyncVoid
     onOpenSearch?: () => AsyncVoid
+    onGuideOpenChange?: (open: boolean) => void
   }
 
   let {
     categories = [],
     bookmarks = [],
     settings = null,
+    cacheSearchEngineIcons = false,
     title = '',
     isAuthenticated = false,
     authLoading = false,
@@ -98,6 +102,7 @@
     activeThemeMode = 'auto',
     onToggleTheme = undefined,
     onOpenSearch = undefined,
+    onGuideOpenChange = undefined,
   }: Props = $props()
 
   // HomeHeroSearch 以 `bind:query` 写回。
@@ -405,7 +410,7 @@
   function updateActiveRootFromScroll(): void {
     if (hasSearchQuery || performance.now() < scrollSpySuppressedUntil || rootSectionNodes.size === 0) return
 
-    const threshold = navigationScrollOffset + 36
+    const threshold = getHomeNavigationScrollOffset() + 36
     const sectionTops = new Map(
       [...rootSectionNodes].map(([rootId, node]) => [rootId, node.getBoundingClientRect().top]),
     )
@@ -418,22 +423,42 @@
     if (nextId !== activeId) activeId = nextId
   }
 
+  function interruptHomeScroll(event: Event): void {
+    if (event.type === 'keydown' && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes((event as KeyboardEvent).key)) return
+    if (performance.now() >= scrollSpySuppressedUntil) return
+    scrollSpySuppressedUntil = 0
+    // Native programmatic smooth scroll is not consistently interrupted by user input.
+    // Stop at the current position before letting the wheel, touch, or key scroll normally.
+    window.scrollTo({ top: window.scrollY, behavior: 'instant' })
+    scheduleActiveRootUpdate()
+  }
+
   function scrollHomeTo(target: HTMLElement, behavior: ScrollBehavior = 'smooth', desiredTopDistance = navigationScrollOffset): void {
+    const currentScroll = window.scrollY
     const targetRect = target.getBoundingClientRect()
     const finalScroll = getHomeScrollTarget({
-      currentScroll: window.scrollY,
+      currentScroll,
       targetTop: targetRect.top,
       windowHeight: window.innerHeight,
       documentHeight: document.documentElement.scrollHeight,
       desiredTopDistance,
     })
-    window.scrollTo({ top: finalScroll, behavior })
+    const steps = getHomeScrollSteps({
+      currentScroll,
+      targetScroll: finalScroll,
+      windowHeight: window.innerHeight,
+      animate: behavior === 'smooth' && window.matchMedia?.('(prefers-reduced-motion: no-preference)').matches === true,
+    })
+    for (const step of steps) window.scrollTo(step)
+  }
+
+  function getHomeNavigationScrollOffset(): number {
+    return isTopNavigation ? Math.max(navigationScrollOffset, topNavBottom + 12) : navigationScrollOffset
   }
 
   function scrollToHomeSortTarget(target: HTMLElement): void {
     scrollSpySuppressedUntil = performance.now() + 900
-    const offset = isTopNavigation ? Math.max(navigationScrollOffset, topNavBottom + 12) : navigationScrollOffset
-    scrollHomeTo(target, 'instant', offset)
+    scrollHomeTo(target, 'instant', getHomeNavigationScrollOffset())
   }
 
   async function scrollContentIntoView(): Promise<void> {
@@ -459,7 +484,7 @@
       return
     }
 
-    scrollHomeTo(targetNode)
+    scrollHomeTo(targetNode, 'smooth', getHomeNavigationScrollOffset())
   }
   async function focusCategory(categoryId: number): Promise<void> {
     // focus 请求由响应式语句触发；等当前更新结束后再改选择，让分类分组重新派生。
@@ -491,11 +516,14 @@
   }
 
   function openGuide(): void {
+    if (guideOpen) return
     guideOpen = true
+    onGuideOpenChange?.(true)
   }
 
   function handleGuideClose(): void {
     guideOpen = false
+    onGuideOpenChange?.(false)
     void tick().then(() => document.querySelector<HTMLButtonElement>('[data-testid="home-actions-menu-trigger"]')?.focus())
   }
 
@@ -507,6 +535,9 @@
     }
 
     window.addEventListener('scroll', scheduleActiveRootUpdate, { passive: true })
+    window.addEventListener('wheel', interruptHomeScroll, { passive: true })
+    window.addEventListener('touchstart', interruptHomeScroll, { passive: true })
+    window.addEventListener('keydown', interruptHomeScroll)
     scheduleActiveRootUpdate()
 
     // 观察首页搜索框离屏状态，驱动浮动搜索按钮（REQ-01 / FR-1.1）。排除设置页的 .preview 实例。
@@ -519,11 +550,15 @@
   })
 
   onDestroy(() => {
+    if (guideOpen) onGuideOpenChange?.(false)
     stopSearchBoxObserver?.()
     stopSearchBoxObserver = null
     cancelSearchFilterUpdate()
     if (typeof window !== 'undefined') {
       window.removeEventListener('scroll', scheduleActiveRootUpdate)
+      window.removeEventListener('wheel', interruptHomeScroll)
+      window.removeEventListener('touchstart', interruptHomeScroll)
+      window.removeEventListener('keydown', interruptHomeScroll)
       if (scrollFrame != null) window.cancelAnimationFrame(scrollFrame)
     }
   })
@@ -564,6 +599,7 @@
     {siteTitleColor}
     {siteTitleFontSize}
     {settings}
+    {cacheSearchEngineIcons}
     topNavigation={isTopNavigation}
     bind:query={searchQuery}
     onCompositionChange={(active) => { searchComposing = active }}
